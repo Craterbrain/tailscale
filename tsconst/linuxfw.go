@@ -40,4 +40,10 @@ const (
 	// routed over the Tailscale network.
 	LinuxBypassMark    = "0x80000"
 	LinuxBypassMarkNum = 0x80000
+
+	// PlaitOS (TS_PLAITOS=1): tailscaled runs as a system daemon beside Android's netd, whose own
+	// fwmark layout uses bits 16-20 (explicit network, protected from VPN, permission, billing).
+	// tailscaled's sockets carry only netd's "protected from VPN" bit with network id 0: netd
+	// routes them on the default network and never into a VPN app's tunnel.
+	PlaitOSBypassMarkNum = 0x20000
 )

@@ -17,6 +17,7 @@ import (
 	"tailscale.com/control/controlknobs"
 	"tailscale.com/feature"
 	"tailscale.com/feature/buildfeatures"
+	"tailscale.com/envknob"
 	"tailscale.com/health"
 	"tailscale.com/net/netaddr"
 	"tailscale.com/types/logger"
@@ -67,6 +68,9 @@ var (
 func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.Bus, _ policyclient.Client, _ *controlknobs.Knobs, interfaceName string) (ret OSConfigurator, err error) {
 	if !buildfeatures.HasDNS || distro.Get() == distro.JetKVM {
 		return NewNoopManager()
+	}
+	if f := envknob.String("TS_PLAITOS_DNS_FILE"); f != "" {
+		return newPlaitOSManager(logf, f), nil
 	}
 
 	env := newOSConfigEnv{

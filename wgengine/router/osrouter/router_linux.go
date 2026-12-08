@@ -1653,9 +1653,28 @@ var ubntIPRules = []netlink.Rule{
 	},
 }
 
+var plaitOS = envknob.RegisterBool("TS_PLAITOS")
+
+// plaitOSIPRules: on PlaitOS (Android), every packet not sent by tailscaled itself looks in table
+// 52 first, ahead of netd's rules (which start at 10000). Table 52 only holds the tailnet's routes,
+// so everything else falls through to netd as before. There is no "unreachable" rule for
+// tailscaled's own packets: Android keeps no routes in the main table, so they continue to netd's
+// default-network rule.
+var plaitOSIPRules = []netlink.Rule{
+	{
+		Priority: 70,
+		Invert:   true,
+		Mark:     tsconst.PlaitOSBypassMarkNum,
+		Table:    tailscaleRouteTable.Num,
+	},
+}
+
 // ipRules returns the appropriate list of ip rules to be used by Tailscale. See
 // comments on baseIPRules and ubntIPRules for more details.
 func ipRules() []netlink.Rule {
+	if plaitOS() {
+		return plaitOSIPRules
+	}
 	if getDistroFunc() == distro.UBNT {
 		return ubntIPRules
 	}

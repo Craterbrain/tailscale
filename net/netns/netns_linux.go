@@ -112,8 +112,15 @@ func controlC(network, address string, c syscall.RawConn) error {
 	return sockErr
 }
 
+// plaitOS: running as PlaitOS's system tunnel daemon on Android (see tsconst.PlaitOSBypassMarkNum).
+var plaitOS = envknob.RegisterBool("TS_PLAITOS")
+
 func setBypassMark(fd uintptr) error {
-	if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, tsconst.LinuxBypassMarkNum); err != nil {
+	mark := tsconst.LinuxBypassMarkNum
+	if plaitOS() {
+		mark = tsconst.PlaitOSBypassMarkNum
+	}
+	if err := unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, mark); err != nil {
 		return fmt.Errorf("setting SO_MARK bypass: %w", err)
 	}
 	return nil
