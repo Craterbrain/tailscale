@@ -21,14 +21,16 @@ import (
 // the tunnel (normally 100.100.100.100). Only split DNS: a configuration without match domains
 // (Tailscale overriding all of the phone's DNS) writes nothing, so the phone keeps its own DNS.
 //
-// File format, one route per line: "<domain> <nameserver> [<nameserver>...]".
+// File format, one route per line: "<domain> %<interface> <nameserver> [<nameserver>...]". The
+// resolver sends those queries on the tunnel's interface only, so they never leave it.
 type plaitOSManager struct {
-	logf logger.Logf
-	path string
+	logf   logger.Logf
+	path   string
+	ifname string
 }
 
-func newPlaitOSManager(logf logger.Logf, path string) *plaitOSManager {
-	return &plaitOSManager{logf: logf, path: path}
+func newPlaitOSManager(logf logger.Logf, path, ifname string) *plaitOSManager {
+	return &plaitOSManager{logf: logf, path: path, ifname: ifname}
 }
 
 func (m *plaitOSManager) SetDNS(cfg OSConfig) error {
@@ -38,8 +40,20 @@ func (m *plaitOSManager) SetDNS(cfg OSConfig) error {
 		for _, a := range cfg.Nameservers {
 			ns = append(ns, a.String())
 		}
-		for _, d := range cfg.MatchDomains {
-			fmt.Fprintf(&buf, "%s %s\n", strings.TrimSuffix(string(d), "."), strings.Join(ns, " "))
+		domains := cfg.MatchDomains
+		if len(domains) == 0 {
+			// The tailnet overrides all DNS ("global nameservers"): PlaitOS keeps split DNS only, but the
+			// tailnet's own names (MagicDNS, its search domains) still belong to it
+			domains = cfg.SearchDomains
+		}
+		seen := map[string]bool{}
+		for _, d := range domains {
+			dom := strings.TrimSuffix(string(d), ".")
+			if dom == "" || seen[dom] {
+				continue
+			}
+			seen[dom] = true
+			fmt.Fprintf(&buf, "%s %%%s %s\n", dom, m.ifname, strings.Join(ns, " "))
 		}
 	}
 	return writeAtomically(m.path, buf.Bytes())

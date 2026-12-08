@@ -57,3 +57,30 @@ func TestParseConfigErrors(t *testing.T) {
 		t.Error("validName")
 	}
 }
+
+func TestRangesAndDNSRoutes(t *testing.T) {
+	base := "[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n"
+	peer := "[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nAllowedIPs = 10.66.0.0/24\n"
+	for _, bad := range []string{"Endpoint = 1.2.3.4:65536\n", "Endpoint = 1.2.3.4:0\n", "PersistentKeepalive = 70000\n"} {
+		if _, err := parseConfig("x", base+peer+bad); err == nil {
+			t.Errorf("accepted %q", bad)
+		}
+	}
+	// A DNS server the tunnel does not route is dropped: its queries would leave in the clear
+	c, err := parseConfig("x", base+"DNS = 10.66.0.1, 8.8.8.8, lab.home.arpa\n"+peer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := wireGuardDNS([]*wgConfig{c}, map[string]error{})
+	want := "lab.home.arpa %" + c.ifname + " 10.66.0.1\n"
+	if got != want {
+		t.Errorf("dns routes %q, want %q", got, want)
+	}
+	c2, _ := parseConfig("y", base+"DNS = 8.8.8.8, lab.home.arpa\n"+peer)
+	if got := wireGuardDNS([]*wgConfig{c2}, map[string]error{}); got != "" {
+		t.Errorf("unrouted server kept: %q", got)
+	}
+	if !c.hasNamedEndpoint() == true && c.peers[0].endpoint != "" {
+		t.Error("hasNamedEndpoint")
+	}
+}

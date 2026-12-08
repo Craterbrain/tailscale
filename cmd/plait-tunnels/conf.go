@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/base64"
+	"net"
 	"fmt"
 	"hash/fnv"
 	"net/netip"
@@ -30,9 +31,40 @@ type wgConfig struct {
 	dnsServers []netip.Addr
 	dnsDomains []string
 	peers      []wgPeer
-	routes     []netip.Prefix // AllowedIPs the phone routes into the tunnel
+	routes     prefixes       // AllowedIPs the phone routes into the tunnel
 	skipped    []string       // AllowedIPs not routed: default routes (split tunnels only)
 	text       string         // the config as read, to tell whether it changed
+}
+
+type prefixes []netip.Prefix
+
+func (ps prefixes) contains(a netip.Addr) bool {
+	for _, p := range ps {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasNamedEndpoint: a peer's endpoint is a host name (looked up when the tunnel comes up).
+func (c *wgConfig) hasNamedEndpoint() bool {
+	for _, p := range c.peers {
+		if host, _, err := net.SplitHostPort(p.endpoint); err == nil {
+			if _, err := netip.ParseAddr(host); err != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func portNumber(v string, allowZero bool) (int, error) {
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > 65535 || (n == 0 && !allowZero) {
+		return 0, fmt.Errorf("%q is not a port number", v)
+	}
+	return n, nil
 }
 
 // ifnameFor gives each tunnel a stable interface name that cannot collide with Android's own
@@ -125,8 +157,11 @@ func parseConfig(name, text string) (*wgConfig, error) {
 				}
 			case "mtu":
 				c.mtu, err = strconv.Atoi(v)
+				if err == nil && (c.mtu < 576 || c.mtu > 9000) {
+					err = fmt.Errorf("%d is out of range", c.mtu)
+				}
 			case "listenport":
-				c.listenPort, err = strconv.Atoi(v)
+				c.listenPort, err = portNumber(v, true)
 			}
 		case "peer":
 			switch k {
@@ -145,10 +180,19 @@ func parseConfig(name, text string) (*wgConfig, error) {
 					peer.allowed = append(peer.allowed, p.Masked())
 				}
 			case "endpoint":
+				_, port, serr := net.SplitHostPort(v)
+				if serr != nil {
+					err = serr
+				} else {
+					_, err = portNumber(port, false)
+				}
 				peer.endpoint = v
 			case "persistentkeepalive":
 				if v != "off" {
 					peer.keepalive, err = strconv.Atoi(v)
+					if err == nil && (peer.keepalive < 0 || peer.keepalive > 65535) {
+						err = fmt.Errorf("%d is out of range", peer.keepalive)
+					}
 				}
 			}
 		default:

@@ -89,7 +89,9 @@ type daemon struct {
 	ts        *exec.Cmd
 	tsDone    chan struct{} // closed when ts exits
 	tsBackoff time.Duration
+	tsNext    time.Time // after a crash, tailscaled starts again no sooner than this
 	retryAt   time.Time // a tunnel failed (often: no network yet to look up its endpoint)
+	resolveAt time.Time // next check for tunnels whose endpoint name may point elsewhere now
 	wg        *wgState
 }
 
@@ -111,6 +113,16 @@ func (d *daemon) run() {
 			d.writeStatus()
 		}
 		d.superviseTailscale(want.Tailscale)
+		d.fixSocket()
+		if len(d.wg.up) > 0 && time.Now().After(d.resolveAt) {
+			d.resolveAt = time.Now().Add(time.Minute)
+			d.mu.Lock()
+			stale := d.wg.staleEndpoints(d.status.WireGuard, 3*time.Minute)
+			d.mu.Unlock()
+			for _, name := range stale {
+				d.wg.reresolve(name)
+			}
+		}
 		if len(d.wg.up) > 0 && time.Since(lastStatus) > 5*time.Second {
 			d.mu.Lock()
 			d.wg.refreshCounters(d.status.WireGuard)
@@ -205,23 +217,48 @@ func validName(n string) bool {
 
 // wireGuardDNS: split DNS only. A tunnel's DNS servers answer for its search domains (the
 // non-address entries of DNS=); a tunnel that lists servers but no domains does not take over
-// the phone's DNS.
+// the phone's DNS. Only servers the tunnel routes are used, and each route names the tunnel's
+// interface: the resolver sends those queries on it and nowhere else, so a private name never
+// goes out in the clear.
 func wireGuardDNS(tunnels []*wgConfig, results map[string]error) string {
 	var sb strings.Builder
 	for _, c := range tunnels {
-		if results[c.name] != nil || len(c.dnsServers) == 0 {
+		if results[c.name] != nil {
 			continue
 		}
 		var ns []string
 		for _, a := range c.dnsServers {
-			ns = append(ns, a.String())
+			if c.routes.contains(a) {
+				ns = append(ns, a.String())
+			}
+		}
+		if len(ns) == 0 {
+			continue
 		}
 		for _, dom := range c.dnsDomains {
-			fmt.Fprintf(&sb, "%s %s\n", dom, strings.Join(ns, " "))
+			fmt.Fprintf(&sb, "%s %%%s %s\n", dom, c.ifname, strings.Join(ns, " "))
 		}
 	}
 	return sb.String()
 }
+
+// fixSocket lets Plait Broker (uid shell) use tailscaled's LocalAPI: tailscaled makes its socket
+// root-only. Only the shell SELinux domain may connect to it (plait_tunnels.te).
+func (d *daemon) fixSocket() {
+	sock := path("tailscaled.sock")
+	fi, err := os.Stat(sock)
+	if err != nil {
+		return
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if ok && st.Gid == shellGID && fi.Mode().Perm() == 0o660 {
+		return
+	}
+	os.Chown(sock, 0, shellGID)
+	os.Chmod(sock, 0o660)
+}
+
+const shellGID = 2000
 
 // superviseTailscale starts tailscaled when wanted, restarts it (with backoff) if it exits, and
 // stops it when no longer wanted.
@@ -237,11 +274,12 @@ func (d *daemon) superviseTailscale(want bool) {
 	switch {
 	case want && !running:
 		d.mu.Lock()
-		backoff := d.tsBackoff
+		next := d.tsNext
 		d.mu.Unlock()
-		if backoff > 0 {
-			time.Sleep(backoff)
+		if time.Now().Before(next) {
+			return // crashed recently: wait, without holding up WireGuard changes
 		}
+		os.Remove(path("tailscaled.sock")) // a fresh socket, with fresh permissions (fixSocket)
 		cmd := exec.Command(*tailscale,
 			"--state="+path("tailscale", "tailscaled.state"),
 			"--statedir="+path("tailscale"),
@@ -262,6 +300,7 @@ func (d *daemon) superviseTailscale(want bool) {
 			d.mu.Lock()
 			d.status.Tailscale.Error = err.Error()
 			d.tsBackoff = min(max(2*d.tsBackoff, 5*time.Second), 5*time.Minute)
+			d.tsNext = time.Now().Add(d.tsBackoff)
 			d.mu.Unlock()
 			d.writeStatus()
 			return
@@ -284,6 +323,9 @@ func (d *daemon) superviseTailscale(want bool) {
 			} else {
 				d.tsBackoff = min(max(2*d.tsBackoff, 5*time.Second), 5*time.Minute)
 			}
+			d.tsNext = time.Now().Add(d.tsBackoff)
+			// its names must not outlive it (the resolver would send them to a dead tunnel)
+			writeAtomically(path("dns", "tailscale"), nil, 0o644)
 			d.status.Tailscale.Running = false
 			if err != nil {
 				d.status.Tailscale.Error = "tailscaled exited: " + err.Error()
@@ -300,11 +342,18 @@ func (d *daemon) superviseTailscale(want bool) {
 		<-d.tsDone
 		d.ts = nil
 		d.tsBackoff = 0
+		d.tsNext = time.Time{}
 		d.mu.Lock()
 		d.status.Tailscale.Running, d.status.Tailscale.Error = false, ""
 		d.mu.Unlock()
 		writeAtomically(path("dns", "tailscale"), nil, 0o644)
 		d.writeStatus()
+	case !want && !running && d.ts != nil:
+		// it exited on its own and is no longer wanted: forget it
+		d.ts = nil
+		d.tsBackoff = 0
+		d.tsNext = time.Time{}
+		writeAtomically(path("dns", "tailscale"), nil, 0o644)
 	}
 }
 

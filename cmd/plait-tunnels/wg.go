@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"log"
 	"net/netip"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -24,9 +26,14 @@ import (
 
 // Routing, next to Android's netd (whose rules start at 10000) and tailscaled (5270, table 52):
 //
-//	5290  fwmark 0x20000/0xff0000 goto 5400   WireGuard's own encrypted packets skip our rules
-//	5300  to <AllowedIP> lookup 5401+n        one rule per routed AllowedIP of tunnel n
-//	5400  nop                                 the goto target; then netd's rules as usual
+//	5290       fwmark 0x20000/0xff0000 goto 5450  WireGuard's own encrypted packets skip our rules
+//	5300-5428  to <AllowedIP> lookup <table>      one rule per routed AllowedIP; longer prefixes first
+//	                                              (priority 5300 + missing bits), so overlapping
+//	                                              tunnels resolve by specificity, not by name
+//	5450       nop                                the goto target; then netd's rules as usual
+//
+// Each tunnel keeps its table (5401-5499) while it is up. Changes are applied as a difference:
+// rules and routes of tunnels that did not change are never removed, not even briefly.
 //
 // Our sockets and WireGuard's carry only netd's "protected from VPN" mark bit with network 0, so
 // netd sends them on the default network and never into a VPN app.
@@ -35,19 +42,21 @@ const (
 	markMask     = 0xff0000
 	prefBypass   = 5290
 	prefTunnel   = 5300
-	prefEnd      = 5400
+	prefEnd      = 5450
 	tableBase    = 5401
+	tableLast    = 5499
 	ifnamePrefix = "wgp"
 )
 
 type wgState struct {
-	up map[string]*wgConfig // name → what is configured now
+	up     map[string]*wgConfig // name → what is configured now
+	tables map[string]int       // name → its routing table, kept while it is up
 }
 
-func newWGState() *wgState { return &wgState{up: map[string]*wgConfig{}} }
+func newWGState() *wgState { return &wgState{up: map[string]*wgConfig{}, tables: map[string]int{}} }
 
-// apply makes the kernel match tunnels: interfaces created, updated or removed, then every rule
-// and route of ours rebuilt (a few microseconds; connections are unaffected).
+// apply makes the kernel match tunnels: interfaces created, updated or removed, then the rules
+// and routes brought to what the tunnels that are up need.
 func (s *wgState) apply(tunnels []*wgConfig) map[string]error {
 	results := map[string]error{}
 	wanted := map[string]*wgConfig{}
@@ -81,13 +90,7 @@ func (s *wgState) apply(tunnels []*wgConfig) map[string]error {
 		}
 		s.up[c.name] = c
 	}
-	if err := s.rebuildRouting(tunnels, results); err != nil {
-		for _, c := range tunnels {
-			if results[c.name] == nil {
-				results[c.name] = fmt.Errorf("routing: %w", err)
-			}
-		}
-	}
+	s.syncRouting(results)
 	return results
 }
 
@@ -125,84 +128,198 @@ func prefixNet(p netip.Prefix) *net.IPNet {
 	return &net.IPNet{IP: p.Addr().AsSlice(), Mask: net.CIDRMask(p.Bits(), p.Addr().BitLen())}
 }
 
-// rebuildRouting deletes every rule and route of ours and adds them for the tunnels that are up.
-func (s *wgState) rebuildRouting(tunnels []*wgConfig, results map[string]error) error {
-	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		rules, err := netlink.RuleList(fam)
+type ruleKey struct {
+	family, priority, table, gotoTarget, typ int
+	mark                                     uint32
+	dst                                      string
+}
+
+// keyOf identifies a rule the same way whether we built it or the kernel listed it (the kernel
+// fills in the action type and reports "no goto" and "no table" its own way).
+func keyOf(r netlink.Rule) ruleKey {
+	k := ruleKey{family: r.Family, priority: r.Priority, table: r.Table, gotoTarget: r.Goto, typ: int(r.Type), mark: r.Mark}
+	if r.Dst != nil {
+		k.dst = r.Dst.String()
+	}
+	if k.gotoTarget < 0 {
+		k.gotoTarget = 0
+	}
+	switch {
+	case k.priority == prefEnd: // our nop goto target (the netlink library does not report the type back)
+		k.typ = unix.FR_ACT_NOP
+	case k.gotoTarget > 0:
+		k.typ = unix.FR_ACT_GOTO
+	case k.typ == 0:
+		k.typ = unix.FR_ACT_TO_TBL
+	}
+	if k.typ != unix.FR_ACT_TO_TBL {
+		k.table = 0
+	}
+	return k
+}
+
+type routeKey struct {
+	table, oif int
+	dst        string
+}
+
+// syncRouting brings our rules and routes to what the tunnels in s.up need: missing ones are
+// added first, then stale ones removed, so nothing that stays is ever briefly missing. A tunnel
+// whose route or rule cannot be added is reported (results) and its DNS routes are left out.
+func (s *wgState) syncRouting(results map[string]error) {
+	// Tables: keep each tunnel's, give new tunnels the lowest free one
+	for name := range s.tables {
+		if s.up[name] == nil {
+			delete(s.tables, name)
+		}
+	}
+	used := map[int]bool{}
+	for _, t := range s.tables {
+		used[t] = true
+	}
+	names := make([]string, 0, len(s.up))
+	for name := range s.up {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if _, ok := s.tables[name]; ok {
+			continue
+		}
+		for t := tableBase; t <= tableLast; t++ {
+			if !used[t] {
+				s.tables[name], used[t] = t, true
+				break
+			}
+		}
+	}
+
+	wantRules := map[ruleKey]netlink.Rule{}
+	wantRoutes := map[routeKey]netlink.Route{}
+	routeOwner := map[routeKey]string{}
+	ruleOwner := map[ruleKey]string{}
+	if len(s.up) > 0 {
+		for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+			end := *netlink.NewRule()
+			end.Family, end.Priority, end.Type, end.Table = fam, prefEnd, unix.FR_ACT_NOP, 0
+			wantRules[keyOf(end)] = end
+			bypass := *netlink.NewRule()
+			bypass.Family, bypass.Priority, bypass.Table = fam, prefBypass, 0
+			bypass.Mark, bypass.Mask, bypass.Goto = bypassMark, ptr(uint32(markMask)), prefEnd
+			wantRules[keyOf(bypass)] = bypass
+		}
+	}
+	for _, name := range names {
+		c, table := s.up[name], s.tables[name]
+		if table == 0 {
+			results[name] = fmt.Errorf("no free routing table")
+			continue
+		}
+		l, err := netlink.LinkByName(c.ifname)
 		if err != nil {
-			return err
+			results[name] = err
+			continue
+		}
+		for _, p := range c.routes {
+			fam, bits := netlink.FAMILY_V4, 32
+			if p.Addr().Is6() {
+				fam, bits = netlink.FAMILY_V6, 128
+			}
+			rt := netlink.Route{LinkIndex: l.Attrs().Index, Dst: prefixNet(p), Table: table, Scope: netlink.SCOPE_LINK}
+			rk := routeKey{table: table, oif: rt.LinkIndex, dst: rt.Dst.String()}
+			wantRoutes[rk], routeOwner[rk] = rt, name
+			rule := *netlink.NewRule()
+			rule.Family, rule.Priority, rule.Table = fam, prefTunnel+(bits-p.Bits()), table
+			rule.Dst = prefixNet(p)
+			k := keyOf(rule)
+			wantRules[k], ruleOwner[k] = rule, name
+		}
+	}
+
+	// Routes first (a rule pointing at an empty table would send traffic nowhere), then rules
+	for k, rt := range wantRoutes {
+		r := rt
+		if err := netlink.RouteReplace(&r); err != nil && results[routeOwner[k]] == nil {
+			results[routeOwner[k]] = fmt.Errorf("route %s: %w", k.dst, err)
+		}
+	}
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+		have := map[ruleKey]bool{}
+		rules, err := netlink.RuleList(fam)
+		if err == nil {
+			for _, r := range rules {
+				if r.Priority < prefBypass || r.Priority > prefEnd {
+					continue
+				}
+				k := keyOf(r)
+				if _, ok := wantRules[k]; ok {
+					have[k] = true
+				}
+			}
+		}
+		for k, r := range wantRules {
+			if k.family != fam || have[k] {
+				continue
+			}
+			rr := r
+			if err := netlink.RuleAdd(&rr); err != nil && !errors.Is(err, unix.EEXIST) {
+				if owner := ruleOwner[k]; owner != "" && results[owner] == nil {
+					results[owner] = fmt.Errorf("rule %s: %w", k.dst, err)
+				}
+			}
 		}
 		for _, r := range rules {
-			if r.Priority >= prefBypass && r.Priority <= prefEnd {
+			if r.Priority < prefBypass || r.Priority > prefEnd {
+				continue
+			}
+			if _, ok := wantRules[keyOf(r)]; !ok {
 				rr := r
 				netlink.RuleDel(&rr)
 			}
 		}
-		for t := tableBase; t < tableBase+100; t++ {
+		// Stale routes in our tables (a tunnel's old routes, or a table no tunnel has now)
+		for t := tableBase; t <= tableLast; t++ {
 			routes, _ := netlink.RouteListFiltered(fam, &netlink.Route{Table: t}, netlink.RT_FILTER_TABLE)
 			for _, rt := range routes {
-				r := rt
-				netlink.RouteDel(&r)
+				if rt.Dst == nil {
+					continue
+				}
+				if _, ok := wantRoutes[routeKey{table: t, oif: rt.LinkIndex, dst: rt.Dst.String()}]; !ok {
+					r := rt
+					netlink.RouteDel(&r)
+				}
 			}
 		}
 	}
-	active := 0
-	for _, c := range tunnels {
-		if results[c.name] == nil && s.up[c.name] != nil {
-			active++
-		}
-	}
-	if active == 0 {
-		return nil
-	}
-	var errAcc error
-	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
-		end := netlink.NewRule()
-		end.Family, end.Priority, end.Type = fam, prefEnd, unix.FR_ACT_NOP
-		end.Table = 0
-		if err := netlink.RuleAdd(end); err != nil && !errors.Is(err, unix.EEXIST) {
-			errAcc = err
-		}
-		bypass := netlink.NewRule()
-		bypass.Family, bypass.Priority = fam, prefBypass
-		bypass.Mark, bypass.Mask = bypassMark, ptr(uint32(markMask))
-		bypass.Goto = prefEnd
-		bypass.Table = 0
-		if err := netlink.RuleAdd(bypass); err != nil && !errors.Is(err, unix.EEXIST) {
-			errAcc = err
-		}
-	}
-	n := 0
-	for _, c := range tunnels {
-		if results[c.name] != nil || s.up[c.name] == nil {
+}
+
+// staleEndpoints: tunnels up with a host name endpoint and no handshake for [age]. Their name
+// may point somewhere else now (a server that moved, a different answer on this network).
+func (s *wgState) staleEndpoints(st map[string]*tunnelStatus, age time.Duration) []string {
+	var out []string
+	for name, c := range s.up {
+		if !c.hasNamedEndpoint() {
 			continue
 		}
-		table := tableBase + n
-		n++
-		l, err := netlink.LinkByName(c.ifname)
-		if err != nil {
-			results[c.name] = err
+		ts := st[name]
+		if ts == nil || !ts.Up {
 			continue
 		}
-		for _, p := range c.routes {
-			fam := netlink.FAMILY_V4
-			if p.Addr().Is6() {
-				fam = netlink.FAMILY_V6
-			}
-			rt := &netlink.Route{LinkIndex: l.Attrs().Index, Dst: prefixNet(p), Table: table, Scope: netlink.SCOPE_LINK}
-			if err := netlink.RouteReplace(rt); err != nil {
-				results[c.name] = fmt.Errorf("route %s: %w", p, err)
-				continue
-			}
-			rule := netlink.NewRule()
-			rule.Family, rule.Priority, rule.Table = fam, prefTunnel, table
-			rule.Dst = prefixNet(p)
-			if err := netlink.RuleAdd(rule); err != nil && !errors.Is(err, unix.EEXIST) {
-				results[c.name] = fmt.Errorf("rule %s: %w", p, err)
-			}
+		if ts.Handshake == 0 || time.Since(time.UnixMilli(ts.Handshake)) > age {
+			out = append(out, name)
 		}
 	}
-	return errAcc
+	return out
+}
+
+// reresolve looks up a tunnel's endpoint names again and gives WireGuard the new addresses,
+// without touching the interface or routes.
+func (s *wgState) reresolve(name string) {
+	if c := s.up[name]; c != nil {
+		if err := configureDevice(c); err != nil {
+			log.Printf("%s: %v", name, err)
+		}
+	}
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -301,7 +418,10 @@ func resolveEndpoint(ep string) ([]byte, error) {
 		return nil, fmt.Errorf("endpoint %q: bad port", ep)
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil {
+	zone := ""
+	if err == nil {
+		zone = addr.Zone()
+	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		ips, lerr := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -328,8 +448,15 @@ func resolveEndpoint(ep string) ([]byte, error) {
 	b := make([]byte, 28)
 	binary.NativeEndian.PutUint16(b[0:], unix.AF_INET6)
 	binary.BigEndian.PutUint16(b[2:], uint16(port))
-	a := addr.As16()
+	a := addr.WithZone("").As16()
 	copy(b[8:], a[:])
+	if zone != "" { // a link-local endpoint needs its interface
+		ifc, err := net.InterfaceByName(zone)
+		if err != nil {
+			return nil, fmt.Errorf("endpoint %q: no interface %s", ep, zone)
+		}
+		binary.NativeEndian.PutUint32(b[24:], uint32(ifc.Index))
+	}
 	return b, nil
 }
 

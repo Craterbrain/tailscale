@@ -70,7 +70,7 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 		return NewNoopManager()
 	}
 	if f := envknob.String("TS_PLAITOS_DNS_FILE"); f != "" {
-		return newPlaitOSManager(logf, f), nil
+		return newPlaitOSManager(logf, f, interfaceName), nil
 	}
 
 	env := newOSConfigEnv{
