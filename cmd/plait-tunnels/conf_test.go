@@ -66,21 +66,29 @@ func TestRangesAndDNSRoutes(t *testing.T) {
 			t.Errorf("accepted %q", bad)
 		}
 	}
-	// A DNS server the tunnel does not route is dropped: its queries would leave in the clear
+	// Every DNS route names the tunnel's interface; the resolver binds to it, so even a server the
+	// tunnel does not route can only fail (WireGuard has no peer for it), never leave in the clear
 	c, err := parseConfig("x", base+"DNS = 10.66.0.1, 8.8.8.8, lab.home.arpa\n"+peer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := wireGuardDNS([]*wgConfig{c}, map[string]error{})
-	want := "lab.home.arpa %" + c.ifname + " 10.66.0.1\n"
+	// kept even when the tunnel failed: its names must not fall back to the public resolver
+	got := wireGuardDNS([]*wgConfig{c}, map[string]error{"x": errFake})
+	want := "lab.home.arpa %" + c.ifname + " 10.66.0.1 8.8.8.8\n"
 	if got != want {
 		t.Errorf("dns routes %q, want %q", got, want)
 	}
-	c2, _ := parseConfig("y", base+"DNS = 8.8.8.8, lab.home.arpa\n"+peer)
-	if got := wireGuardDNS([]*wgConfig{c2}, map[string]error{}); got != "" {
-		t.Errorf("unrouted server kept: %q", got)
+	c2, _ := parseConfig("y", base+"DNS = 10.66.0.1\n"+peer)
+	if got := wireGuardDNS([]*wgConfig{c2}, nil); got != "" {
+		t.Errorf("servers without domains took over DNS: %q", got)
 	}
 	if !c.hasNamedEndpoint() == true && c.peers[0].endpoint != "" {
 		t.Error("hasNamedEndpoint")
 	}
 }
+
+var errFake = &parseErr{}
+
+type parseErr struct{}
+
+func (*parseErr) Error() string { return "down" }

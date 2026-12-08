@@ -49,11 +49,14 @@ const (
 )
 
 type wgState struct {
-	up     map[string]*wgConfig // name → what is configured now
-	tables map[string]int       // name → its routing table, kept while it is up
+	up        map[string]*wgConfig           // name → what is configured now
+	tables    map[string]int                 // name → its routing table, kept while it is up
+	handshake map[string]map[[32]byte]int64 // name → peer → newest handshake (unix ms), from refreshCounters
 }
 
-func newWGState() *wgState { return &wgState{up: map[string]*wgConfig{}, tables: map[string]int{}} }
+func newWGState() *wgState {
+	return &wgState{up: map[string]*wgConfig{}, tables: map[string]int{}, handshake: map[string]map[[32]byte]int64{}}
+}
 
 // apply makes the kernel match tunnels: interfaces created, updated or removed, then the rules
 // and routes brought to what the tunnels that are up need.
@@ -263,8 +266,18 @@ func (s *wgState) syncRouting(results map[string]error) {
 			}
 			rr := r
 			if err := netlink.RuleAdd(&rr); err != nil && !errors.Is(err, unix.EEXIST) {
-				if owner := ruleOwner[k]; owner != "" && results[owner] == nil {
-					results[owner] = fmt.Errorf("rule %s: %w", k.dst, err)
+				if owner := ruleOwner[k]; owner != "" {
+					if results[owner] == nil {
+						results[owner] = fmt.Errorf("rule %s: %w", k.dst, err)
+					}
+				} else {
+					// the shared bypass or end rule: without it WireGuard's own packets could loop, so
+					// no tunnel counts as up
+					for _, name := range names {
+						if results[name] == nil {
+							results[name] = fmt.Errorf("routing rule %d: %w", k.priority, err)
+						}
+					}
 				}
 			}
 		}
@@ -293,32 +306,69 @@ func (s *wgState) syncRouting(results map[string]error) {
 	}
 }
 
-// staleEndpoints: tunnels up with a host name endpoint and no handshake for [age]. Their name
-// may point somewhere else now (a server that moved, a different answer on this network).
-func (s *wgState) staleEndpoints(st map[string]*tunnelStatus, age time.Duration) []string {
-	var out []string
+// stalePeer is one peer whose endpoint is a host name and that has had no handshake for a while.
+type stalePeer struct {
+	tunnel   string
+	ifname   string
+	key      [32]byte
+	endpoint string
+}
+
+// staleEndpoints: peers, each judged by its own handshake, whose endpoint is a host name that may
+// point somewhere else now (a server that moved, a different answer on this network).
+func (s *wgState) staleEndpoints(age time.Duration) []stalePeer {
+	var out []stalePeer
 	for name, c := range s.up {
-		if !c.hasNamedEndpoint() {
-			continue
-		}
-		ts := st[name]
-		if ts == nil || !ts.Up {
-			continue
-		}
-		if ts.Handshake == 0 || time.Since(time.UnixMilli(ts.Handshake)) > age {
-			out = append(out, name)
+		for _, p := range c.peers {
+			host, _, err := net.SplitHostPort(p.endpoint)
+			if err != nil {
+				continue
+			}
+			if _, err := netip.ParseAddr(host); err == nil {
+				continue // a literal address: nothing to look up
+			}
+			hs := s.handshake[name][p.publicKey]
+			if hs == 0 || time.Since(time.UnixMilli(hs)) > age {
+				out = append(out, stalePeer{tunnel: name, ifname: c.ifname, key: p.publicKey, endpoint: p.endpoint})
+			}
 		}
 	}
 	return out
 }
 
-// reresolve looks up a tunnel's endpoint names again and gives WireGuard the new addresses,
-// without touching the interface or routes.
-func (s *wgState) reresolve(name string) {
-	if c := s.up[name]; c != nil {
-		if err := configureDevice(c); err != nil {
-			log.Printf("%s: %v", name, err)
-		}
+// refresh looks the peer's endpoint up again and updates only that peer's endpoint: the
+// interface, the routes and every other peer (and its session) stay as they are.
+func (p stalePeer) refresh() {
+	sa, err := resolveEndpoint(p.endpoint)
+	if err != nil {
+		log.Printf("%s: %v", p.tunnel, err)
+		return
+	}
+	conn, fam, err := wgConn()
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	ae := mnl.NewAttributeEncoder()
+	ae.String(unix.WGDEVICE_A_IFNAME, p.ifname)
+	ae.Nested(unix.WGDEVICE_A_PEERS, func(pe *mnl.AttributeEncoder) error {
+		pe.Nested(0, func(e *mnl.AttributeEncoder) error {
+			e.Bytes(unix.WGPEER_A_PUBLIC_KEY, p.key[:])
+			e.Uint32(unix.WGPEER_A_FLAGS, unix.WGPEER_F_UPDATE_ONLY)
+			e.Bytes(unix.WGPEER_A_ENDPOINT, sa)
+			return nil
+		})
+		return nil
+	})
+	data, err := ae.Encode()
+	if err != nil {
+		return
+	}
+	if _, err := conn.Execute(genetlink.Message{
+		Header: genetlink.Header{Command: unix.WG_CMD_SET_DEVICE, Version: fam.Version},
+		Data:   data,
+	}, fam.ID, mnl.Request|mnl.Acknowledge); err != nil {
+		log.Printf("%s: updating an endpoint: %v", p.tunnel, err)
 	}
 }
 
@@ -486,6 +536,7 @@ func (s *wgState) refreshCounters(st map[string]*tunnelStatus) {
 			continue
 		}
 		var rx, tx, hs int64
+		shakes := map[[32]byte]int64{}
 		for _, m := range msgs {
 			ad, err := mnl.NewAttributeDecoder(m.Data)
 			if err != nil {
@@ -498,8 +549,13 @@ func (s *wgState) refreshCounters(st map[string]*tunnelStatus) {
 				ad.Nested(func(peers *mnl.AttributeDecoder) error {
 					for peers.Next() {
 						peers.Nested(func(p *mnl.AttributeDecoder) error {
+							var key [32]byte
+							var peerHs int64
+							defer func() { shakes[key] = peerHs }()
 							for p.Next() {
 								switch p.Type() {
+								case unix.WGPEER_A_PUBLIC_KEY:
+									copy(key[:], p.Bytes())
 								case unix.WGPEER_A_RX_BYTES:
 									rx += int64(p.Uint64())
 								case unix.WGPEER_A_TX_BYTES:
@@ -509,7 +565,9 @@ func (s *wgState) refreshCounters(st map[string]*tunnelStatus) {
 									if len(b) >= 16 {
 										sec := int64(binary.NativeEndian.Uint64(b[0:]))
 										nsec := int64(binary.NativeEndian.Uint64(b[8:]))
-										if ms := sec*1000 + nsec/1e6; ms > hs {
+										ms := sec*1000 + nsec/1e6
+										peerHs = ms
+										if ms > hs {
 											hs = ms
 										}
 									}
@@ -523,5 +581,6 @@ func (s *wgState) refreshCounters(st map[string]*tunnelStatus) {
 			}
 		}
 		ts.Rx, ts.Tx, ts.Handshake = rx, tx, hs
+		s.handshake[name] = shakes
 	}
 }

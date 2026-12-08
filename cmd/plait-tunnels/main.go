@@ -32,6 +32,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -92,6 +93,7 @@ type daemon struct {
 	tsNext    time.Time // after a crash, tailscaled starts again no sooner than this
 	retryAt   time.Time // a tunnel failed (often: no network yet to look up its endpoint)
 	resolveAt time.Time // next check for tunnels whose endpoint name may point elsewhere now
+	resolving atomic.Bool
 	wg        *wgState
 }
 
@@ -117,10 +119,16 @@ func (d *daemon) run() {
 		if len(d.wg.up) > 0 && time.Now().After(d.resolveAt) {
 			d.resolveAt = time.Now().Add(time.Minute)
 			d.mu.Lock()
-			stale := d.wg.staleEndpoints(d.status.WireGuard, 3*time.Minute)
+			stale := d.wg.staleEndpoints(3 * time.Minute)
 			d.mu.Unlock()
-			for _, name := range stale {
-				d.wg.reresolve(name)
+			if len(stale) > 0 && d.resolving.CompareAndSwap(false, true) {
+				// Lookups can take seconds each: never on the loop that applies the user's changes
+				go func() {
+					defer d.resolving.Store(false)
+					for _, p := range stale {
+						p.refresh()
+					}
+				}()
 			}
 		}
 		if len(d.wg.up) > 0 && time.Since(lastStatus) > 5*time.Second {
@@ -217,20 +225,16 @@ func validName(n string) bool {
 
 // wireGuardDNS: split DNS only. A tunnel's DNS servers answer for its search domains (the
 // non-address entries of DNS=); a tunnel that lists servers but no domains does not take over
-// the phone's DNS. Only servers the tunnel routes are used, and each route names the tunnel's
-// interface: the resolver sends those queries on it and nowhere else, so a private name never
-// goes out in the clear.
-func wireGuardDNS(tunnels []*wgConfig, results map[string]error) string {
+// the phone's DNS. Each route names the tunnel's interface: the resolver sends those queries on
+// it and nowhere else. Routes stay while the tunnel is wanted, even when it is down or failing:
+// then the lookup fails (no interface, or a server WireGuard has no peer for) instead of the name
+// going to the public resolver. Only turning the tunnel off releases its names.
+func wireGuardDNS(tunnels []*wgConfig, _ map[string]error) string {
 	var sb strings.Builder
 	for _, c := range tunnels {
-		if results[c.name] != nil {
-			continue
-		}
 		var ns []string
 		for _, a := range c.dnsServers {
-			if c.routes.contains(a) {
-				ns = append(ns, a.String())
-			}
+			ns = append(ns, a.String())
 		}
 		if len(ns) == 0 {
 			continue
@@ -324,8 +328,8 @@ func (d *daemon) superviseTailscale(want bool) {
 				d.tsBackoff = min(max(2*d.tsBackoff, 5*time.Second), 5*time.Minute)
 			}
 			d.tsNext = time.Now().Add(d.tsBackoff)
-			// its names must not outlive it (the resolver would send them to a dead tunnel)
-			writeAtomically(path("dns", "tailscale"), nil, 0o644)
+			// Its DNS routes stay while Tailscale is wanted: with tailscale0 gone, tailnet names fail
+			// rather than reaching the public resolver. Turning Tailscale off clears them.
 			d.status.Tailscale.Running = false
 			if err != nil {
 				d.status.Tailscale.Error = "tailscaled exited: " + err.Error()
@@ -361,8 +365,10 @@ func (d *daemon) superviseTailscale(want bool) {
 // DNS routes. tailscaled cleans up its own on start.
 func (d *daemon) cleanupStale() {
 	d.wg.apply(nil)
-	writeAtomically(path("dns", "wireguard"), nil, 0o644)
-	writeAtomically(path("dns", "tailscale"), nil, 0o644)
+	// Names of tunnels still wanted stay routed (failing closed) until they are up again
+	if !readDesired().Tailscale {
+		writeAtomically(path("dns", "tailscale"), nil, 0o644)
+	}
 }
 
 func (d *daemon) writeStatus() {
