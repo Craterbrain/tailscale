@@ -10,8 +10,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net"
 	"log"
+	"net"
 	"net/netip"
 	"sort"
 	"strconv"
@@ -27,10 +27,23 @@ import (
 // Routing, next to Android's netd (whose rules start at 10000) and tailscaled (5270, table 52):
 //
 //	5290       fwmark 0x20000/0xff0000 goto 5450  WireGuard's own encrypted packets skip our rules
+//	5295       oif <full tunnel's interface> lookup <its table>
+//	                                              sockets bound to the full tunnel (its DNS servers,
+//	                                              asked by the resolver) whatever their mark
 //	5300-5428  to <AllowedIP> lookup <table>      one rule per routed AllowedIP; longer prefixes first
 //	                                              (priority 5300 + missing bits), so overlapping
 //	                                              tunnels resolve by specificity, not by name
+//	           a full tunnel's default route is the least specific of these (5332 IPv4, 5428 IPv6):
+//	           not fwmark 0x20000/0x20000 lookup <table>, so sockets netd marks "protected from VPN"
+//	           (the network stack's validation and captive portal checks, as with an Android VPN)
+//	           keep using the real network
 //	5450       nop                                the goto target; then netd's rules as usual
+//
+// A full tunnel's table holds its default route and "throw" routes for the local networks
+// (every subnet the phone is on, link-local, multicast, broadcast): those lookups fall through to
+// netd's rules, so the LAN (printers, casting, mDNS discovery) stays reachable on Wi-Fi. The
+// throws follow the phone's addresses (checked every two seconds). Only one tunnel at a time can
+// carry the default route.
 //
 // Each tunnel keeps its table (5401-5499) while it is up. Changes are applied as a difference:
 // rules and routes of tunnels that did not change are never removed, not even briefly.
@@ -41,6 +54,7 @@ const (
 	bypassMark   = 0x20000
 	markMask     = 0xff0000
 	prefBypass   = 5290
+	prefOif      = 5295
 	prefTunnel   = 5300
 	prefEnd      = 5450
 	tableBase    = 5401
@@ -49,9 +63,11 @@ const (
 )
 
 type wgState struct {
-	up        map[string]*wgConfig           // name → what is configured now
-	tables    map[string]int                 // name → its routing table, kept while it is up
+	up        map[string]*wgConfig          // name → what is configured now
+	tables    map[string]int                // name → its routing table, kept while it is up
 	handshake map[string]map[[32]byte]int64 // name → peer → newest handshake (unix ms), from refreshCounters
+	full      string                        // the tunnel carrying the default route, "" = none
+	lanSig    string                        // the local networks the full tunnel's throws were made for
 }
 
 func newWGState() *wgState {
@@ -134,13 +150,15 @@ func prefixNet(p netip.Prefix) *net.IPNet {
 type ruleKey struct {
 	family, priority, table, gotoTarget, typ int
 	mark                                     uint32
-	dst                                      string
+	dst, oif                                 string
+	invert                                   bool
 }
 
 // keyOf identifies a rule the same way whether we built it or the kernel listed it (the kernel
 // fills in the action type and reports "no goto" and "no table" its own way).
 func keyOf(r netlink.Rule) ruleKey {
-	k := ruleKey{family: r.Family, priority: r.Priority, table: r.Table, gotoTarget: r.Goto, typ: int(r.Type), mark: r.Mark}
+	k := ruleKey{family: r.Family, priority: r.Priority, table: r.Table, gotoTarget: r.Goto, typ: int(r.Type), mark: r.Mark,
+		oif: r.OifName, invert: r.Invert}
 	if r.Dst != nil {
 		k.dst = r.Dst.String()
 	}
@@ -164,6 +182,77 @@ func keyOf(r netlink.Rule) ruleKey {
 type routeKey struct {
 	table, oif int
 	dst        string
+}
+
+// dstKey: a route's destination as a key; the kernel may list a default route without one.
+func dstKey(rt netlink.Route, fam int) string {
+	if rt.Dst != nil {
+		return rt.Dst.String()
+	}
+	if fam == netlink.FAMILY_V6 {
+		return "::/0"
+	}
+	return "0.0.0.0/0"
+}
+
+// Always local, whatever network the phone is on: link-local, multicast, broadcast.
+var alwaysLocal = []netip.Prefix{
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("255.255.255.255/32"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// localNetworks: the subnets of the phone's own interfaces (Wi-Fi, mobile data, Ethernet, a VPN
+// app's), not counting loopback, our tunnels, tailscale0 and Android's dummy interface.
+func localNetworks() []netip.Prefix {
+	names := map[int]string{}
+	links, _ := netlink.LinkList()
+	for _, l := range links {
+		names[l.Attrs().Index] = l.Attrs().Name
+	}
+	seen := map[netip.Prefix]bool{}
+	var out []netip.Prefix
+	addrs, _ := netlink.AddrList(nil, netlink.FAMILY_ALL)
+	for _, a := range addrs {
+		n := names[a.LinkIndex]
+		if n == "" || n == "lo" || strings.HasPrefix(n, ifnamePrefix) || strings.HasPrefix(n, "tailscale") ||
+			strings.HasPrefix(n, "dummy") || a.Scope == unix.RT_SCOPE_HOST || a.IPNet == nil {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(a.IP)
+		if !ok {
+			continue
+		}
+		ones, _ := a.Mask.Size()
+		if ones == 0 {
+			continue
+		}
+		p := netip.PrefixFrom(ip.Unmap(), ones).Masked()
+		if p.Addr().IsLinkLocalUnicast() || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].String() < out[j].String() })
+	return out
+}
+
+func lanSignature(ps []netip.Prefix) string {
+	var sb strings.Builder
+	for _, p := range ps {
+		sb.WriteString(p.String())
+		sb.WriteByte(' ')
+	}
+	return sb.String()
+}
+
+// lanChanged: the phone's local networks are not what the full tunnel's throws were made for
+// (it joined another Wi-Fi, mobile data got a new address).
+func (s *wgState) lanChanged() bool {
+	return s.full != "" && lanSignature(localNetworks()) != s.lanSig
 }
 
 // syncRouting brings our rules and routes to what the tunnels in s.up need: missing ones are
@@ -194,6 +283,20 @@ func (s *wgState) syncRouting(results map[string]error) {
 				s.tables[name], used[t] = t, true
 				break
 			}
+		}
+	}
+
+	// The full tunnel: the first by name; another one that also wants the default route keeps
+	// its split routes and reports why it does not carry everything
+	s.full = ""
+	for _, name := range names {
+		if !s.up[name].full() {
+			continue
+		}
+		if s.full == "" {
+			s.full = name
+		} else if results[name] == nil {
+			results[name] = fmt.Errorf("only one tunnel can carry all traffic; %s already does", s.full)
 		}
 	}
 
@@ -237,6 +340,44 @@ func (s *wgState) syncRouting(results map[string]error) {
 			k := keyOf(rule)
 			wantRules[k], ruleOwner[k] = rule, name
 		}
+		if name != s.full {
+			continue
+		}
+		lan := localNetworks()
+		s.lanSig = lanSignature(lan)
+		for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
+			v6 := fam == netlink.FAMILY_V6
+			if (v6 && !c.fullV6) || (!v6 && !c.fullV4) {
+				continue
+			}
+			def, bits := netip.MustParsePrefix("0.0.0.0/0"), 32
+			if v6 {
+				def, bits = netip.MustParsePrefix("::/0"), 128
+			}
+			rt := netlink.Route{LinkIndex: l.Attrs().Index, Dst: prefixNet(def), Table: table, Scope: netlink.SCOPE_LINK}
+			rk := routeKey{table: table, oif: rt.LinkIndex, dst: def.String()}
+			wantRoutes[rk], routeOwner[rk] = rt, name
+			for _, p := range append(append([]netip.Prefix{}, alwaysLocal...), lan...) {
+				if p.Addr().Is6() != v6 {
+					continue
+				}
+				th := netlink.Route{Dst: prefixNet(p), Table: table, Type: unix.RTN_THROW}
+				tk := routeKey{table: table, dst: th.Dst.String()}
+				wantRoutes[tk], routeOwner[tk] = th, name
+			}
+			all := *netlink.NewRule()
+			all.Family, all.Priority, all.Table = fam, prefTunnel+bits, table
+			all.Mark, all.Mask, all.Invert = bypassMark, ptr(uint32(bypassMark)), true
+			k := keyOf(all)
+			wantRules[k], ruleOwner[k] = all, name
+			bound := *netlink.NewRule()
+			bound.Family, bound.Priority, bound.Table, bound.OifName = fam, prefOif, table, c.ifname
+			k = keyOf(bound)
+			wantRules[k], ruleOwner[k] = bound, name
+		}
+	}
+	if s.full == "" {
+		s.lanSig = ""
 	}
 
 	// Routes first (a rule pointing at an empty table would send traffic nowhere), then rules
@@ -294,10 +435,11 @@ func (s *wgState) syncRouting(results map[string]error) {
 		for t := tableBase; t <= tableLast; t++ {
 			routes, _ := netlink.RouteListFiltered(fam, &netlink.Route{Table: t}, netlink.RT_FILTER_TABLE)
 			for _, rt := range routes {
-				if rt.Dst == nil {
-					continue
+				oif := rt.LinkIndex
+				if rt.Type == unix.RTN_THROW {
+					oif = 0 // the kernel lists IPv6 throw routes on lo
 				}
-				if _, ok := wantRoutes[routeKey{table: t, oif: rt.LinkIndex, dst: rt.Dst.String()}]; !ok {
+				if _, ok := wantRoutes[routeKey{table: t, oif: oif, dst: dstKey(rt, fam)}]; !ok {
 					r := rt
 					netlink.RouteDel(&r)
 				}

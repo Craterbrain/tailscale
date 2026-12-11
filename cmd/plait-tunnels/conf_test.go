@@ -33,9 +33,9 @@ func TestParseConfig(t *testing.T) {
 	if p.keepalive != 25 || p.endpoint != "vpn.example.com:51820" || len(p.allowed) != 4 {
 		t.Errorf("peer: %+v", p)
 	}
-	// split only: default routes are kept for WireGuard but not routed; host bits are masked
-	if len(c.routes) != 2 || c.routes[1].String() != "192.168.1.0/24" || len(c.skipped) != 2 {
-		t.Errorf("routes %v skipped %v", c.routes, c.skipped)
+	// default routes make it a full tunnel instead of split routes; host bits are masked
+	if len(c.routes) != 2 || c.routes[1].String() != "192.168.1.0/24" || !c.fullV4 || !c.fullV6 || !c.full() {
+		t.Errorf("routes %v full %v/%v", c.routes, c.fullV4, c.fullV6)
 	}
 	if len(c.ifname) > 15 || c.ifname != ifnameFor("lab") {
 		t.Errorf("ifname %q", c.ifname)
@@ -45,7 +45,7 @@ func TestParseConfig(t *testing.T) {
 func TestParseConfigErrors(t *testing.T) {
 	for _, bad := range []string{
 		"[Interface]\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\n", // no key
-		"[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n",       // no peer
+		"[Interface]\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n",        // no peer
 		"[Interface]\nPrivateKey = short\n",
 		"[Wat]\n",
 	} {
@@ -73,22 +73,23 @@ func TestRangesAndDNSRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	// kept even when the tunnel failed: its names must not fall back to the public resolver
-	got := wireGuardDNS([]*wgConfig{c}, map[string]error{"x": errFake})
+	got := wireGuardDNS([]*wgConfig{c}, "")
 	want := "lab.home.arpa %" + c.ifname + " 10.66.0.1 8.8.8.8\n"
 	if got != want {
 		t.Errorf("dns routes %q, want %q", got, want)
 	}
 	c2, _ := parseConfig("y", base+"DNS = 10.66.0.1\n"+peer)
-	if got := wireGuardDNS([]*wgConfig{c2}, nil); got != "" {
+	if got := wireGuardDNS([]*wgConfig{c2}, ""); got != "" {
 		t.Errorf("servers without domains took over DNS: %q", got)
+	}
+	// the full tunnel takes every name (a root route), after its own domains
+	if got, want := wireGuardDNS([]*wgConfig{c, c2}, "y"), want+". %"+c2.ifname+" 10.66.0.1\n"; got != want {
+		t.Errorf("full tunnel dns %q, want %q", got, want)
+	}
+	if c2.full() {
+		t.Error("split config counted as full")
 	}
 	if !c.hasNamedEndpoint() == true && c.peers[0].endpoint != "" {
 		t.Error("hasNamedEndpoint")
 	}
 }
-
-var errFake = &parseErr{}
-
-type parseErr struct{}
-
-func (*parseErr) Error() string { return "down" }

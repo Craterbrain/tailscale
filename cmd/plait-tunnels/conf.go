@@ -5,9 +5,9 @@ package main
 
 import (
 	"encoding/base64"
-	"net"
 	"fmt"
 	"hash/fnv"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -31,9 +31,10 @@ type wgConfig struct {
 	dnsServers []netip.Addr
 	dnsDomains []string
 	peers      []wgPeer
-	routes     prefixes       // AllowedIPs the phone routes into the tunnel
-	skipped    []string       // AllowedIPs not routed: default routes (split tunnels only)
-	text       string         // the config as read, to tell whether it changed
+	routes     prefixes // AllowedIPs the phone routes into the tunnel (split routes, never a default route)
+	fullV4     bool     // AllowedIPs has 0.0.0.0/0: a full tunnel for IPv4
+	fullV6     bool     // AllowedIPs has ::/0: a full tunnel for IPv6
+	text       string   // the config as read, to tell whether it changed
 }
 
 type prefixes []netip.Prefix
@@ -217,7 +218,12 @@ func parseConfig(name, text string) (*wgConfig, error) {
 		}
 		for _, a := range p.allowed {
 			if a.Bits() == 0 {
-				c.skipped = append(c.skipped, a.String())
+				// a default route: the full-tunnel rule carries it (wg.go), not a split route
+				if a.Addr().Is4() {
+					c.fullV4 = true
+				} else {
+					c.fullV6 = true
+				}
 				continue
 			}
 			c.routes = append(c.routes, a)
@@ -228,3 +234,6 @@ func parseConfig(name, text string) (*wgConfig, error) {
 	}
 	return c, nil
 }
+
+// full: the tunnel carries all traffic (of at least one address family), not only its networks.
+func (c *wgConfig) full() bool { return c.fullV4 || c.fullV6 }

@@ -428,6 +428,14 @@ func (r *linuxRouter) Close() error {
 func (r *linuxRouter) setupNetfilterLocked(kind string) error {
 	r.netfilterKind = kind
 
+	if plaitOS() {
+		// Android's netd owns netfilter, and the plait_tunnels domain may not touch it (nor
+		// does it need to: platformCanNetfilter keeps the mode off). A no-op runner keeps
+		// the code paths that call it unconditionally working.
+		r.nfr = linuxfw.NewFakeNetfilterRunner()
+		return nil
+	}
+
 	var err error
 	r.nfr, err = linuxfw.New(r.logf, r.netfilterKind)
 	if err != nil {
@@ -1948,6 +1956,9 @@ func normalizeCIDR(cidr netip.Prefix) string {
 // platformCanNetfilter reports whether the current distro/environment supports
 // running iptables/nftables commands.
 func platformCanNetfilter() bool {
+	if plaitOS() {
+		return false // see setupNetfilterLocked
+	}
 	switch getDistroFunc() {
 	case distro.Synology:
 		// Synology doesn't support iptables or nftables. Attempting to run it

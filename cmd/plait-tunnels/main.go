@@ -6,7 +6,9 @@
 // plait-tunnels is PlaitOS's system tunnel daemon. It runs Tailscale (tailscaled) and kernel
 // WireGuard interfaces side by side, as part of the system rather than as an Android VPN: each
 // carries only its own networks (the tailnet, a tunnel's AllowedIPs), routed by policy rules that
-// sit ahead of netd's, so Wi-Fi/mobile data, a VPN app and both tunnels all work at once.
+// sit ahead of netd's, so Wi-Fi/mobile data, a VPN app and both tunnels all work at once. One
+// WireGuard tunnel whose AllowedIPs include a default route can carry all other traffic too (a full
+// tunnel); the local networks stay on Wi-Fi (wg.go).
 //
 // It is started by init (plait_tunnels.rc) as root in its own SELinux domain and is driven by
 // files in /data/plait/tunnels, which Shield writes through Plait Broker:
@@ -56,7 +58,7 @@ type tunnelStatus struct {
 	Tx        int64  `json:"tx"`
 	Handshake int64  `json:"handshake"` // unix millis of the newest handshake, 0 = none yet
 	Error     string `json:"error,omitempty"`
-	Skipped   []string `json:"skipped,omitempty"` // AllowedIPs left out (a default route: split tunnels only)
+	Full      bool   `json:"full,omitempty"` // carries all traffic but the local networks
 }
 
 type status struct {
@@ -131,6 +133,14 @@ func (d *daemon) run() {
 				}()
 			}
 		}
+		if d.wg.lanChanged() {
+			// another Wi-Fi, a new address: the full tunnel's local-network throws follow it
+			results := map[string]error{}
+			d.wg.syncRouting(results)
+			for name, err := range results {
+				log.Printf("%s: %v", name, err)
+			}
+		}
 		if len(d.wg.up) > 0 && time.Since(lastStatus) > 5*time.Second {
 			d.mu.Lock()
 			d.wg.refreshCounters(d.status.WireGuard)
@@ -194,7 +204,7 @@ func (d *daemon) reconcileWireGuard(want desired) bool {
 		st[name] = &tunnelStatus{Error: e}
 	}
 	for _, c := range tunnels {
-		s := &tunnelStatus{Interface: c.ifname, Skipped: c.skipped}
+		s := &tunnelStatus{Interface: c.ifname, Full: c.name == d.wg.full}
 		if err := results[c.name]; err != nil {
 			s.Error = err.Error()
 			retry = true
@@ -207,7 +217,7 @@ func (d *daemon) reconcileWireGuard(want desired) bool {
 	d.status.WireGuard = st
 	d.wg.refreshCounters(st)
 	d.mu.Unlock()
-	writeAtomically(path("dns", "wireguard"), []byte(wireGuardDNS(tunnels, results)), 0o644)
+	writeAtomically(path("dns", "wireguard"), []byte(wireGuardDNS(tunnels, d.wg.full)), 0o644)
 	return retry
 }
 
@@ -223,13 +233,15 @@ func validName(n string) bool {
 	return true
 }
 
-// wireGuardDNS: split DNS only. A tunnel's DNS servers answer for its search domains (the
-// non-address entries of DNS=); a tunnel that lists servers but no domains does not take over
-// the phone's DNS. Each route names the tunnel's interface: the resolver sends those queries on
+// wireGuardDNS: a tunnel's DNS servers answer for its search domains (the non-address entries of
+// DNS=). A split tunnel that lists servers but no domains does not take over the phone's DNS; the
+// full tunnel (full) does: a root route "." sends every name to its servers, so lookups do not
+// leave outside the tunnel (the resolver still lets the network stack's own checks use the
+// network's DNS). Each route names the tunnel's interface: the resolver sends those queries on
 // it and nowhere else. Routes stay while the tunnel is wanted, even when it is down or failing:
 // then the lookup fails (no interface, or a server WireGuard has no peer for) instead of the name
 // going to the public resolver. Only turning the tunnel off releases its names.
-func wireGuardDNS(tunnels []*wgConfig, _ map[string]error) string {
+func wireGuardDNS(tunnels []*wgConfig, full string) string {
 	var sb strings.Builder
 	for _, c := range tunnels {
 		var ns []string
@@ -241,6 +253,9 @@ func wireGuardDNS(tunnels []*wgConfig, _ map[string]error) string {
 		}
 		for _, dom := range c.dnsDomains {
 			fmt.Fprintf(&sb, "%s %%%s %s\n", dom, c.ifname, strings.Join(ns, " "))
+		}
+		if c.name == full {
+			fmt.Fprintf(&sb, ". %%%s %s\n", c.ifname, strings.Join(ns, " "))
 		}
 	}
 	return sb.String()
@@ -298,7 +313,8 @@ func (d *daemon) superviseTailscale(want bool) {
 			"TMPDIR="+path("tmp"),
 			"HOME="+path("tailscale"),
 		)
-		cmd.Stdout, cmd.Stderr = logWriter{"tailscaled"}, logWriter{"tailscaled"}
+		tsLog := &lastError{}
+		cmd.Stdout, cmd.Stderr = logWriter{tag: "tailscaled", last: tsLog}, logWriter{tag: "tailscaled", last: tsLog}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		if err := cmd.Start(); err != nil {
 			d.mu.Lock()
@@ -332,7 +348,11 @@ func (d *daemon) superviseTailscale(want bool) {
 			// rather than reaching the public resolver. Turning Tailscale off clears them.
 			d.status.Tailscale.Running = false
 			if err != nil {
+				// init sends our own log nowhere: Shield shows why it stopped
 				d.status.Tailscale.Error = "tailscaled exited: " + err.Error()
+				if line := tsLog.get(); line != "" {
+					d.status.Tailscale.Error = "tailscaled stopped: " + line
+				}
 			}
 			d.writeStatusLocked()
 		}()
@@ -395,11 +415,42 @@ func writeAtomically(p string, data []byte, mode os.FileMode) error {
 	return os.Rename(tmp, p)
 }
 
-type logWriter struct{ tag string }
+type logWriter struct {
+	tag  string
+	last *lastError // remembers the newest line that reports an error, if set
+}
 
 func (w logWriter) Write(p []byte) (int, error) {
 	for _, line := range strings.Split(strings.TrimRight(string(p), "\n"), "\n") {
 		log.Printf("%s: %s", w.tag, line)
+		if w.last != nil && strings.Contains(strings.ToLower(line), "error") {
+			w.last.set(line)
+		}
 	}
 	return len(p), nil
+}
+
+// lastError: a child's newest error line, for the status file.
+type lastError struct {
+	mu   sync.Mutex
+	line string
+}
+
+func (l *lastError) set(line string) {
+	// drop Go's log timestamp ("2026/12/09 15:39:11 ")
+	if len(line) > 20 && line[4] == '/' && line[7] == '/' && line[10] == ' ' {
+		line = line[20:]
+	}
+	if len(line) > 300 {
+		line = line[:300] + "…"
+	}
+	l.mu.Lock()
+	l.line = line
+	l.mu.Unlock()
+}
+
+func (l *lastError) get() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.line
 }
